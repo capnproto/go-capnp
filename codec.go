@@ -81,6 +81,13 @@ func (d *Decoder) Decode() (*Message, error) {
 		return nil, exc.WrapError("decode: read segments", err)
 	}
 
+	if hdr.maxSegment() == 0 {
+		a := SingleSegment(nil).(*SingleSegmentArena)
+		a.seg.data = buf
+		msg, _, err := NewMessage(a)
+		return msg, err
+	}
+
 	arena := MultiSegment(nil)
 	if err = arena.demux(hdr, buf, bp); err != nil {
 		return nil, exc.WrapError("decode", err)
