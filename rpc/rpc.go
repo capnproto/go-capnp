@@ -550,6 +550,15 @@ func (c *Conn) send(ctx context.Context) func() error {
 				return err
 			}
 
+			if batch, ok := c.transport.(writeGroup); ok {
+				if next, ready := c.sendRx.TryRecv(); ready {
+					if err := c.sendGroup(batch, async, next); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+
 			if err := async.Send(); err != nil {
 				return err
 			}
@@ -2191,26 +2200,28 @@ func (as asyncSend) Abort(err error) {
 	}
 }
 
-func (as asyncSend) Send() error {
-	defer as.release()
-
-	outcome := sendOutcome{disposition: sendSucceeded}
+func (as asyncSend) prepareOutcome() (sendOutcome, bool) {
 	switch {
 	case as.preSendErr != nil:
-		outcome.disposition = sendDefinitelyUnsent
-		outcome.err = as.preSendErr
-		outcome.fatal = as.fatalIfUnsent
+		return sendOutcome{
+			disposition: sendDefinitelyUnsent,
+			err:         as.preSendErr,
+			fatal:       as.fatalIfUnsent,
+		}, false
 	case as.ctx.Err() != nil:
-		outcome.disposition = sendDefinitelyUnsent
-		outcome.err = as.ctx.Err()
-		outcome.fatal = as.fatalIfUnsent
+		return sendOutcome{
+			disposition: sendDefinitelyUnsent,
+			err:         as.ctx.Err(),
+			fatal:       as.fatalIfUnsent,
+		}, false
 	default:
-		if err := as.send(); err != nil {
-			outcome.disposition = sendDeliveryAmbiguous
-			outcome.err = err
-			outcome.fatal = true
-		}
+		return sendOutcome{disposition: sendSucceeded}, true
 	}
+}
+
+func (as asyncSend) finishOutcome(outcome sendOutcome) error {
+	defer as.release()
+
 	if outcome.err != nil {
 		outcome.err = rpcerr.WrapFailed("send message", outcome.err)
 	}
@@ -2221,4 +2232,62 @@ func (as asyncSend) Send() error {
 		return outcome.err
 	}
 	return nil
+}
+
+func (as asyncSend) Send() error {
+	outcome, ready := as.prepareOutcome()
+	if ready {
+		if err := as.send(); err != nil {
+			outcome.disposition = sendDeliveryAmbiguous
+			outcome.err = err
+			outcome.fatal = true
+		}
+	}
+	return as.finishOutcome(outcome)
+}
+
+type writeGroup interface {
+	BeginGroup()
+	EndGroup() error
+}
+
+func (c *Conn) sendGroup(batch writeGroup, first, second asyncSend) error {
+	items := [32]asyncSend{first, second}
+	n := 2
+	for n < len(items) {
+		next, ok := c.sendRx.TryRecv()
+		if !ok {
+			break
+		}
+		items[n] = next
+		n++
+	}
+	var outcomes [len(items)]sendOutcome
+	var sent [len(items)]bool
+	batch.BeginGroup()
+	for i := 0; i < n; i++ {
+		outcome, ready := items[i].prepareOutcome()
+		if ready {
+			sent[i] = true
+			if err := items[i].send(); err != nil {
+				outcome.disposition = sendDeliveryAmbiguous
+				outcome.err = err
+				outcome.fatal = true
+			}
+		}
+		outcomes[i] = outcome
+	}
+	flushErr := batch.EndGroup()
+	var firstFatal error
+	for i := 0; i < n; i++ {
+		if sent[i] && outcomes[i].err == nil && flushErr != nil {
+			outcomes[i].disposition = sendDeliveryAmbiguous
+			outcomes[i].err = flushErr
+			outcomes[i].fatal = true
+		}
+		if err := items[i].finishOutcome(outcomes[i]); err != nil && firstFatal == nil {
+			firstFatal = err
+		}
+	}
+	return firstFatal
 }
