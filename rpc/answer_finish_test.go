@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"capnproto.org/go/capnp/v3"
+	"capnproto.org/go/capnp/v3/rpc/transport"
 	rpccp "capnproto.org/go/capnp/v3/std/capnp/rpc"
 )
 
@@ -102,3 +103,90 @@ func TestBootstrapReuseReleasesUnsentReturn(t *testing.T) {
 		t.Fatal("unsent Bootstrap Return was not released")
 	}
 }
+
+func TestEmptyReturnSetsNoFinishNeededAndRetiresAnswer(t *testing.T) {
+	left, right := transport.NewPipe(16)
+	server := NewConn(transport.New(left), &Options{
+		BootstrapClient: capnp.NewClient(emptyReturnHook{}),
+	})
+	defer server.Close()
+
+	peer := transport.New(right)
+	defer peer.Close()
+
+	out, err := peer.NewMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := out.Message().NewBootstrap()
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot.SetQuestionId(0)
+	if err := out.Send(); err != nil {
+		t.Fatal(err)
+	}
+	out.Release()
+
+	bootRet, err := peer.RecvMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootRet.Release()
+
+	callOut, err := peer.NewMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	call, err := callOut.Message().NewCall()
+	if err != nil {
+		t.Fatal(err)
+	}
+	call.SetQuestionId(1)
+	call.SetInterfaceId(0x1234)
+	call.SetMethodId(0)
+	tgt, err := call.NewTarget()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt.SetImportedCap(0)
+	if err := callOut.Send(); err != nil {
+		t.Fatal(err)
+	}
+	callOut.Release()
+
+	in, err := peer.RecvMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Release()
+	ret, err := in.Message().Return()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ret.NoFinishNeeded() {
+		t.Fatal("empty Return did not set noFinishNeeded")
+	}
+
+	server.withLocked(func(c *lockedConn) {
+		if _, ok := c.lk.answers.Find(1); ok {
+			t.Fatal("answer entry still present after noFinishNeeded Return")
+		}
+	})
+}
+
+type emptyReturnHook struct{}
+
+func (emptyReturnHook) Send(context.Context, capnp.Send) (*capnp.Answer, capnp.ReleaseFunc) {
+	return capnp.ErrorAnswer(capnp.Method{}, errors.New("unused")), func() {}
+}
+
+func (emptyReturnHook) Recv(_ context.Context, r capnp.Recv) capnp.PipelineCaller {
+	r.Return()
+	r.Returner.ReleaseResults()
+	return nil
+}
+
+func (emptyReturnHook) Brand() capnp.Brand { return capnp.Brand{} }
+func (emptyReturnHook) String() string     { return "emptyReturnHook" }
+func (emptyReturnHook) Shutdown()          {}
