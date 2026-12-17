@@ -1079,11 +1079,26 @@ func (c Client) SendStreamCall(ctx context.Context, s Send) error {
 		c.finishStream(tail, nil)
 		return err
 	}
-	go func() {
-		_, err := ans.Future().Ptr()
-		release()
-		c.finishStream(tail, err)
-	}()
+	if p := ans.f.promise; p != nil {
+		l := p.state.Lock()
+		if l.Value().isResolved() {
+			err := l.Value().err
+			l.Unlock()
+			release()
+			c.finishStream(tail, err)
+			return nil
+		}
+		l.Value().signals = append(l.Value().signals, func() {
+			_, err := ans.Future().Ptr()
+			release()
+			c.finishStream(tail, err)
+		})
+		l.Unlock()
+		return nil
+	}
+	_, err = ans.Future().Ptr()
+	release()
+	c.finishStream(tail, err)
 	return nil
 }
 
@@ -1093,13 +1108,22 @@ func (c Client) finishStream(tail *streamTail, err error) {
 			s.stream.err = err
 		}
 	})
+	if tail.prev == nil {
+		close(tail.done)
+		return
+	}
+	select {
+	case <-tail.prev.done:
+		tail.prev = nil
+		close(tail.done)
+		return
+	default:
+	}
 	go func() {
-		if tail.prev != nil {
-			<-tail.prev.done
-			// Drop the link so completed prefixes become collectible; only
-			// this goroutine reads prev after registration.
-			tail.prev = nil
-		}
+		<-tail.prev.done
+		// Drop the link so completed prefixes become collectible; only
+		// this goroutine reads prev after registration.
+		tail.prev = nil
 		close(tail.done)
 	}()
 }

@@ -44,7 +44,8 @@ type Promise struct {
 type promiseState struct {
 	// signals is a list of callbacks to invoke on resolution. Has at least
 	// one element if the promise is unresolved or pending, nil if resolved.
-	signals []func()
+	signals    []func()
+	signalsBuf [2]func()
 
 	// caller is the hook to make pipelined calls with.  Set to nil once
 	// the promise leaves the unresolved state.
@@ -89,11 +90,14 @@ func NewPromise(m Method, pc PipelineCaller, resolver Resolver[Ptr]) *Promise {
 		method:   m,
 		resolved: resolved,
 		state: mutex.New(promiseState{
-			signals: []func(){func() { close(resolved) }},
-			caller:  pc,
+			caller: pc,
 		}),
 		resolver: resolver,
 	}
+	p.state.With(func(s *promiseState) {
+		s.signalsBuf[0] = func() { close(resolved) }
+		s.signals = s.signalsBuf[:1]
+	})
 	p.ans.f.promise = p
 	p.ans.metadata = *NewMetadata()
 	return p
@@ -193,14 +197,27 @@ func (p *Promise) Resolve(r Ptr, e error) {
 		<-callsStopped
 	}
 
+	var (
+		inline [2]func()
+		n      int
+		extra  []func()
+	)
 	p.state.With(func(p *promiseState) {
 		// Move p into resolved state.
 		p.result, p.err = r, e
-		for _, f := range p.signals {
-			f()
+		n = copy(inline[:], p.signals)
+		if len(p.signals) > len(inline) {
+			extra = p.signals[len(inline):]
 		}
 		p.signals = nil
+		p.signalsBuf = [2]func(){}
 	})
+	for i := 0; i < n; i++ {
+		inline[i]()
+	}
+	for _, f := range extra {
+		f()
+	}
 }
 
 // requireUnresolved is a helper method for checking for duplicate
