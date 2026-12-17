@@ -252,3 +252,27 @@ func TestStreamHeaderPadding(t *testing.T) {
 		t.Errorf("Encode = % 02x; want % 02x", out, want)
 	}
 }
+
+func TestDecodeSingleSegmentUsesSingleSegmentArena(t *testing.T) {
+	t.Parallel()
+
+	want := incrementingData(16)
+	msg, _, err := NewMessage(SingleSegment(want))
+	require.NoError(t, err)
+
+	var wire bytes.Buffer
+	require.NoError(t, NewEncoder(&wire).Encode(msg))
+
+	got, err := NewDecoder(&wire).Decode()
+	require.NoError(t, err)
+	defer got.Release()
+
+	if _, ok := got.Arena.(*SingleSegmentArena); !ok {
+		t.Fatalf("Arena = %T; want *SingleSegmentArena", got.Arena)
+	}
+	seg, err := got.Segment(0)
+	require.NoError(t, err)
+	if !bytes.Equal(seg.Data(), want) {
+		t.Fatalf("segment data = %x; want %x", seg.Data(), want)
+	}
+}
