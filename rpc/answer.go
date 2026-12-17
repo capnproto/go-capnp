@@ -332,6 +332,10 @@ func (ans *ansent) completeSendReturn(dq *deferred.Queue) error {
 	ans.flags |= resultsReady
 
 	fin := ans.flags.Contains(finishReceived)
+	noFinish := !fin && !ans.lockedConn().lk.closing && ans.sendMsg != nil && ans.promise == nil && !ans.returner.results.IsValid() && ans.returner.ret.Message().CapTable().Len() == 0
+	if noFinish {
+		ans.returner.ret.SetNoFinishNeeded(true)
+	}
 	if ans.sendMsg != nil {
 		if ans.promise != nil {
 			if fin {
@@ -350,7 +354,11 @@ func (ans *ansent) completeSendReturn(dq *deferred.Queue) error {
 	}
 
 	ans.flags |= returnSent
-	if fin {
+	if fin || noFinish {
+		if noFinish && ans.cancel != nil {
+			ans.cancel()
+			ans.cancel = nil
+		}
 		return ans.destroy(dq)
 	}
 	return nil
